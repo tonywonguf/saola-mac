@@ -187,7 +187,7 @@ cmd_setup() {
     return 0
   fi
   if [ "$DRY" = 1 ]; then
-    python3 "$LIBEXEC/saola-configure-handy" "$HANDY_SETTINGS" --dry-run
+    python3 -I "$LIBEXEC/saola-configure-handy" "$HANDY_SETTINGS" --dry-run
   else
     quit_handy
     # The settings file can hold API keys. The backup is readable only by you.
@@ -195,7 +195,7 @@ cmd_setup() {
       (umask 077 && cp "$HANDY_SETTINGS" "$HANDY_SETTINGS.bak-saola")
       chmod 600 "$HANDY_SETTINGS.bak-saola"
     fi
-    python3 "$LIBEXEC/saola-configure-handy" "$HANDY_SETTINGS"
+    python3 -I "$LIBEXEC/saola-configure-handy" "$HANDY_SETTINGS"
     open -a Handy || say "open Handy yourself"
   fi
 
@@ -226,7 +226,7 @@ cmd_test() {
   curl -sf -m 60 "http://$GUARD/v1/chat/completions" -H 'Content-Type: application/json' -d "{
     \"model\": \"s1-mini\", \"reasoning_effort\": \"none\",
     \"messages\": [{\"role\": \"user\", \"content\": \"[Styling: semi-formal] [Structure: prose] [Context: general]\\n$text\"}]
-  }" | python3 -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"].strip())'
+  }" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"].strip())'
 }
 
 cmd_uninstall() {
