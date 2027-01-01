@@ -44,7 +44,11 @@ do_() {
   if [ "$DRY" = 1 ]; then say "would run: $*"; else "$@"; fi
 }
 have() { command -v "$1" >/dev/null 2>&1; }
-up() { curl -sf -m 2 -o /dev/null "http://$1/$2"; }
+up() { curl -sf --noproxy "*" -m 2 -o /dev/null "http://$1/$2"; }
+# True when a process of this account has the port. lsof does not show the sockets of other accounts.
+mine() { [ -n "$(PATH=$PATH:/usr/sbin lsof -nP -t -a -u "$(id -u)" -iTCP:"${1##*:}" -sTCP:LISTEN 2>/dev/null)" ]; }
+# True when another account has the port, also when it hides (404, no answer). Exit code 7: nothing listens.
+taken() { local rc=0; up "$1" "$2" || rc=$?; [ "$rc" != 7 ] && ! mine "$1"; }
 sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
 uses_brew_service() { have brew && brew list --formula saola >/dev/null 2>&1; }
 
@@ -90,7 +94,8 @@ EOF
   launchctl bootstrap "gui/$(id -u)" "$AGENT_PLIST"
 }
 
-handy_running() { pgrep -x Handy >/dev/null 2>&1 || pgrep -x handy >/dev/null 2>&1; }
+# Only the Handy of this account counts. Another account on the Mac can run its own.
+handy_running() { pgrep -u "$(id -u)" -x Handy >/dev/null 2>&1 || pgrep -u "$(id -u)" -x handy >/dev/null 2>&1; }
 
 quit_handy() {
   handy_running || return 0
@@ -121,15 +126,17 @@ cmd_setup() {
   step "4. Start the Ollama server on $OLLAMA"
   if up "$OLLAMA" api/version; then
     say "already running"
+    mine "$OLLAMA" || say "Note: another account on this Mac runs this server and can read your text."
   else
     do_ brew services start ollama
     if [ "$DRY" = 0 ] && ! wait_for "$OLLAMA" api/version 30; then
+      ! taken "$OLLAMA" api/version || die "another account on this Mac uses $OLLAMA, so your Ollama cannot start. Quit Ollama in that account and run 'saola setup' again."
       die "Ollama does not answer on $OLLAMA. Look at: brew services info ollama"
     fi
   fi
 
   step "5. S1-mini, the cleanup model ($((MODEL_BYTES / 1000000)) MB)"
-  if [ "$DRY" = 0 ] && ollama list 2>/dev/null | grep -q '^s1-mini'; then
+  if [ "$DRY" = 0 ] && ollama list 2>/dev/null | grep '^s1-mini' >/dev/null; then
     say "already in Ollama"
   else
     local f="$DATA/models/$MODEL_FILE"
@@ -170,12 +177,15 @@ cmd_setup() {
   else
     if [ "$DRY" = 1 ]; then say "would write $AGENT_PLIST and load it"; else write_agent; fi
   fi
-  if [ "$DRY" = 0 ] && ! wait_for "$GUARD" v1/models 15; then
-    die "handy-guard does not answer on $GUARD. Look at: saola status"
+  local ok=1
+  [ "$DRY" = 1 ] || wait_for "$GUARD" v1/models 15 || ok=0
+  if [ "$DRY" = 0 ] && taken "$GUARD" v1/models; then
+    die "another account on this Mac uses $GUARD, so your handy-guard cannot start. If Handy is connected already, that account gets your text now. Run: saola uninstall"
   fi
+  [ "$ok" = 1 ] || die "handy-guard does not answer on $GUARD. Look at: saola status"
 
   step "8. Keep S1-mini loaded"
-  do_ curl -sf -m 60 -o /dev/null "http://$OLLAMA/api/generate" -d '{"model":"s1-mini","keep_alive":-1}'
+  do_ curl -sf --noproxy "*" -m 60 -o /dev/null "http://$OLLAMA/api/generate" -d '{"model":"s1-mini","keep_alive":-1}'
 
   step "9. Handy cleanup settings"
   if [ ! -f "$HANDY_SETTINGS" ]; then
@@ -187,7 +197,7 @@ cmd_setup() {
     return 0
   fi
   if [ "$DRY" = 1 ]; then
-    python3 "$LIBEXEC/saola-configure-handy" "$HANDY_SETTINGS" --dry-run
+    python3 -I "$LIBEXEC/saola-configure-handy" "$HANDY_SETTINGS" --dry-run
   else
     quit_handy
     # The settings file can hold API keys. The backup is readable only by you.
@@ -195,11 +205,12 @@ cmd_setup() {
       (umask 077 && cp "$HANDY_SETTINGS" "$HANDY_SETTINGS.bak-saola")
       chmod 600 "$HANDY_SETTINGS.bak-saola"
     fi
-    python3 "$LIBEXEC/saola-configure-handy" "$HANDY_SETTINGS"
+    python3 -I "$LIBEXEC/saola-configure-handy" "$HANDY_SETTINGS"
     open -a Handy || say "open Handy yourself"
   fi
 
   step "Done"
+  [ "$DRY" = 1 ] || mine "$OLLAMA" || say "Note: another account on this Mac runs Ollama on $OLLAMA and can read your text."
   say "Hold Option+Shift+Space, speak, and release. Handy types the cleaned text."
   say "Option+Space gives the raw text with no cleanup."
   say "Run 'saola test' to try the cleanup without the microphone."
@@ -208,25 +219,32 @@ cmd_setup() {
 cmd_status() {
   need_mac
   printf 'saola %s\n' "$VERSION"
-  if up "$OLLAMA" api/version; then echo "ollama      running on $OLLAMA"; else echo "ollama      NOT running (brew services start ollama)"; fi
-  if have ollama && ollama list 2>/dev/null | grep -q '^s1-mini'; then echo "s1-mini     in Ollama"; else echo "s1-mini     missing (saola setup)"; fi
-  if up "$GUARD" v1/models; then echo "handy-guard running on $GUARD"; else echo "handy-guard NOT running (saola setup)"; fi
-  if [ -f "$HANDY_SETTINGS" ] && grep -q 'localhost:11436' "$HANDY_SETTINGS"; then
+  if taken "$OLLAMA" api/version; then echo "ollama      running on $OLLAMA (another account runs it and can read your text)"
+  elif up "$OLLAMA" api/version; then echo "ollama      running on $OLLAMA"
+  else echo "ollama      NOT running (brew services start ollama)"; fi
+  if have ollama && ollama list 2>/dev/null | grep '^s1-mini' >/dev/null; then echo "s1-mini     in Ollama"; else echo "s1-mini     missing (saola setup)"; fi
+  if taken "$GUARD" v1/models; then echo "handy-guard NOT yours: another account on this Mac uses $GUARD"
+  elif up "$GUARD" v1/models; then echo "handy-guard running on $GUARD"
+  else echo "handy-guard NOT running (saola setup)"; fi
+  if [ -f "$HANDY_SETTINGS" ] && grep -qF "http://$GUARD/" "$HANDY_SETTINGS"; then
     echo "handy       cleanup goes to handy-guard"
+  elif [ -f "$HANDY_SETTINGS" ] && grep -qF "http://localhost:${GUARD##*:}/" "$HANDY_SETTINGS"; then
+    echo "handy       cleanup uses the old address localhost (run saola setup)"
   else
     echo "handy       cleanup not set (open Handy one time, quit it, then saola setup)"
   fi
 }
 
 cmd_test() {
+  ! taken "$GUARD" v1/models || die "another account on this Mac uses $GUARD. Look at: saola status"
   up "$GUARD" v1/models || die "handy-guard is not running. Run: saola setup"
   local text="um so i think we should uh meet on tuesday no wait wednesday at three"
   echo "in:  $text"
   printf 'out: '
-  curl -sf -m 60 "http://$GUARD/v1/chat/completions" -H 'Content-Type: application/json' -d "{
+  curl -sf --noproxy "*" -m 60 "http://$GUARD/v1/chat/completions" -H 'Content-Type: application/json' -d "{
     \"model\": \"s1-mini\", \"reasoning_effort\": \"none\",
     \"messages\": [{\"role\": \"user\", \"content\": \"[Styling: semi-formal] [Structure: prose] [Context: general]\\n$text\"}]
-  }" | python3 -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"].strip())'
+  }" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"].strip())'
 }
 
 cmd_uninstall() {
@@ -251,7 +269,8 @@ cmd_uninstall() {
     say "no backup, nothing to do"
   fi
   step "3. Remove S1-mini from Ollama and erase the downloaded model"
-  if have ollama; then do_ ollama rm s1-mini || true; fi
+  if taken "$OLLAMA" api/version; then say "another account runs the Ollama server, so its s1-mini stays"
+  elif have ollama; then do_ ollama rm s1-mini || true; fi
   case "$DATA" in
     */saola | */saola/) do_ rm -rf "$DATA" ;;
     *) say "SAOLA_DATA ($DATA) does not end in /saola. Erase it yourself." ;;

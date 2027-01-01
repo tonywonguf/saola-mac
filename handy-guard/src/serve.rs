@@ -4,7 +4,8 @@
 //! rules to the user message, sends the request on to the upstream server, and returns the
 //! answer to Handy. Only `GET /v1/models` and `POST /v1/chat/completions` are forwarded; any
 //! other path gets 404, and a request whose Host header is not localhost or 127.0.0.1 gets 403
-//! (so a DNS-rebinding page cannot use the proxy to get around Ollama's own Host check).
+//! (so a DNS-rebinding page cannot use the proxy to get around Ollama's own Host check). A
+//! request with the headers that a browser adds for a web page (Origin, Sec-Fetch-Site) gets 403.
 //!
 //! The proxy fails open: when the upstream is down, errors, or does not answer within the
 //! total deadline, a chat request gets a valid chat completion whose content is the transcript
@@ -12,18 +13,21 @@
 //!
 //! Only plain HTTP/1.1 with Content-Length is handled, which is what Handy and Ollama use on
 //! localhost. Each connection is one request (Connection: close). Request limits: 16 KiB of
-//! request line and headers, 1 MiB of body, a total read deadline, 8 concurrent requests, and
-//! no chunked request bodies (answer 411).
+//! request line and headers, 64 KiB of body, a total read deadline, 8 concurrent requests, and
+//! no chunked request bodies (answer 411). When all 8 places are in use, a new connection takes
+//! the place of the oldest one that has not sent its whole request yet.
 
 use crate::rules::{apply, Rule};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const MAX_HEAD: usize = 16 * 1024;
-pub const MAX_BODY: usize = 1024 * 1024;
+/// About 11,000 words. The JSON tree of a body can need about 130 times its size: 8 MiB for one
+/// request, 64 MiB for 8.
+pub const MAX_BODY: usize = 64 * 1024;
 pub const MAX_CONCURRENT: usize = 8;
 pub const MAX_UPSTREAM_BODY: usize = 8 * 1024 * 1024;
 pub const LOG_MAX: u64 = 1024 * 1024;
@@ -178,6 +182,16 @@ pub fn host_allowed(host: &str) -> bool {
         None => host,
     };
     name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1"
+}
+
+/// True when a browser sent the request for a web page. A browser adds Origin to each POST of a
+/// page and Sec-Fetch-Site to each request ("none" is an address that the user typed). Handy
+/// and curl send neither.
+fn from_web_page(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("origin")
+            || (k.eq_ignore_ascii_case("sec-fetch-site") && !v.eq_ignore_ascii_case("none"))
+    })
 }
 
 /// True for the two requests that are forwarded.
@@ -376,9 +390,10 @@ fn decode_chunked(mut b: &[u8]) -> Vec<u8> {
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 
 /// Append one line to the request log. At 1 MiB the log moves to `requests.log.1` (one old
-/// file is kept) and a new log starts.
+/// file is kept) and a new log starts. Control characters of the request become `?`.
 fn log_line(cfg: &Config, line: &str) {
     let Some(log) = &cfg.log else { return };
+    let line = line.replace(|c: char| c.is_control() && c != '\t', "?");
     let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if std::fs::metadata(log)
         .map(|m| m.len() >= LOG_MAX)
@@ -481,12 +496,11 @@ fn send(
     ))?;
     let mut head = format!("{} {} HTTP/1.1\r\n", req.method, req.path);
     for (k, v) in &req.headers {
-        // Host is set to the upstream address. Origin and Referer are not passed on.
+        // Host is set to the upstream address. Referer is not passed on.
         let skip = [
             "content-length",
             "connection",
             "host",
-            "origin",
             "referer",
             "transfer-encoding",
         ];
@@ -542,9 +556,41 @@ fn short_err(e: &std::io::Error) -> String {
     }
 }
 
-fn handle(mut client: TcpStream, cfg: &Config) -> std::io::Result<()> {
+/// Connections that have not sent their whole request yet, oldest first.
+#[derive(Clone, Default)]
+struct Waiting(Arc<Mutex<Vec<(u64, TcpStream)>>>);
+
+impl Waiting {
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<(u64, TcpStream)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// False when the connection was closed to make room.
+    fn remove(&self, id: u64) -> bool {
+        let mut list = self.list();
+        let before = list.len();
+        list.retain(|(i, _)| *i != id);
+        list.len() != before
+    }
+
+    /// Close the oldest connection. False when no connection waits.
+    fn close_oldest(&self) -> bool {
+        let mut list = self.list();
+        if list.is_empty() {
+            return false;
+        }
+        let _ = list.remove(0).1.shutdown(Shutdown::Both);
+        true
+    }
+}
+
+fn handle(mut client: TcpStream, cfg: &Config, waiting: &Waiting, id: u64) -> std::io::Result<()> {
+    let req = read_request(&client, cfg.read_timeout);
+    if !waiting.remove(id) {
+        return Ok(());
+    }
     client.set_write_timeout(Some(Duration::from_secs(10)))?;
-    let req = match read_request(&client, cfg.read_timeout) {
+    let req = match req {
         Ok(r) => r,
         Err(Refusal(code, msg)) => {
             log_line(cfg, &format!("refused\t{code}\t{msg}"));
@@ -558,6 +604,10 @@ fn handle(mut client: TcpStream, cfg: &Config) -> std::io::Result<()> {
     if !host_ok {
         log_line(cfg, "refused\t403\thost");
         return respond_error(&mut client, 403, "Host must be localhost or 127.0.0.1");
+    }
+    if from_web_page(&req.headers) {
+        log_line(cfg, "refused\t403\torigin");
+        return respond_error(&mut client, 403, "requests from web pages are refused");
     }
     if !route_allowed(&req.method, &req.path) {
         log_line(
@@ -683,18 +733,24 @@ impl Drop for Slot {
 pub fn serve_on(listener: TcpListener, cfg: Config) -> std::io::Result<()> {
     let cfg = Arc::new(cfg);
     let active = Arc::new(AtomicUsize::new(0));
-    for conn in listener.incoming() {
+    let waiting = Waiting::default();
+    for (id, conn) in (0u64..).zip(listener.incoming()) {
         let Ok(mut conn) = conn else { continue };
-        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONCURRENT {
+        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONCURRENT && !waiting.close_oldest() {
             active.fetch_sub(1, Ordering::SeqCst);
             let _ = conn.set_write_timeout(Some(Duration::from_secs(1)));
             let _ = respond_error(&mut conn, 503, "too many requests");
             continue;
         }
-        let (cfg, slot) = (cfg.clone(), Slot(active.clone()));
+        let Ok(c) = conn.try_clone() else {
+            active.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        };
+        waiting.list().push((id, c));
+        let (cfg, slot, waiting) = (cfg.clone(), Slot(active.clone()), waiting.clone());
         std::thread::spawn(move || {
             let _slot = slot;
-            if let Err(e) = handle(conn, &cfg) {
+            if let Err(e) = handle(conn, &cfg, &waiting, id) {
                 eprintln!("handy-guard: request failed: {e}");
             }
         });

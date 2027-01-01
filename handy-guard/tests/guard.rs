@@ -2,7 +2,7 @@
 //! truncated answers and log rotation. A fake upstream is a std TcpListener thread.
 
 use handy_guard::rules::{parse_rules, DEFAULT_RULES};
-use handy_guard::serve::{serve_on, Config};
+use handy_guard::serve::{serve_on, Config, MAX_BODY};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
@@ -277,7 +277,8 @@ fn a_huge_content_length_is_refused_without_reading_it() {
     );
     assert_eq!(raw(&g, req.as_bytes()).0, 413);
     let req = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: {g}\r\nContent-Length: 1048577\r\n\r\n"
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {g}\r\nContent-Length: {}\r\n\r\n",
+        MAX_BODY + 1
     );
     assert_eq!(raw(&g, req.as_bytes()).0, 413);
     // The proxy still works.
@@ -285,12 +286,12 @@ fn a_huge_content_length_is_refused_without_reading_it() {
 }
 
 #[test]
-fn a_body_of_exactly_one_mib_is_accepted() {
+fn a_body_of_the_largest_size_is_accepted() {
     let up = fake(|s, _| json_reply(s, "200 OK", &completion("ok", "stop")));
     let g = guard(&up, |_| {});
-    let pad = "a".repeat(1024 * 1024 - 100);
+    let pad = "a".repeat(MAX_BODY - 10);
     let body = format!("{{\"pad\":\"{pad}\"}}");
-    assert!(body.len() <= 1024 * 1024);
+    assert_eq!(body.len(), 64 * 1024);
     let (status, _) = raw(&g, &request("POST", "/v1/chat/completions", &g, &body));
     assert_eq!(status, 200); // not refused for size (413); relayed to the fake upstream
 }
@@ -347,12 +348,37 @@ fn a_slow_client_gets_a_timeout() {
 }
 
 #[test]
-fn too_many_open_connections_get_a_503() {
-    let g = guard(&closed_port(), |c| c.read_timeout = Duration::from_secs(3));
-    let idle: Vec<TcpStream> = (0..8).map(|_| TcpStream::connect(&g).unwrap()).collect();
+fn too_many_requests_at_a_time_get_a_503() {
+    let (tx, rx) = mpsc::channel::<()>();
+    let tx = std::sync::Mutex::new(tx);
+    let up = fake(move |_s, _req| {
+        let _ = tx.lock().unwrap().send(());
+        std::thread::sleep(Duration::from_secs(3));
+    });
+    let g = guard(&up, |c| c.deadline = Duration::from_secs(5));
+    let busy: Vec<_> = (0..8)
+        .map(|_| {
+            let g = g.clone();
+            std::thread::spawn(move || chat(&g).0)
+        })
+        .collect();
+    for _ in 0..8 {
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
+    assert_eq!(raw(&g, &request("GET", "/v1/models", &g, "")).0, 503);
+    for b in busy {
+        assert_eq!(b.join().unwrap(), 200);
+    }
+}
+
+#[test]
+fn silent_connections_make_room_for_a_request() {
+    let g = guard(&closed_port(), |c| c.read_timeout = Duration::from_secs(5));
+    let idle: Vec<TcpStream> = (0..40).map(|_| TcpStream::connect(&g).unwrap()).collect();
     std::thread::sleep(Duration::from_millis(200));
-    let (status, _) = raw(&g, b"GET /v1/models HTTP/1.1\r\n\r\n");
-    assert_eq!(status, 503);
+    let t = Instant::now();
+    assert_eq!(content_of(&chat(&g).1), TRANSCRIPT);
+    assert!(t.elapsed() < Duration::from_secs(2));
     drop(idle);
 }
 
@@ -438,18 +464,48 @@ fn the_host_header_must_be_local_and_is_sent_on_as_the_upstream_address() {
         format!("127.0.0.1:{port}"),
         "LOCALHOST".to_string(),
     ] {
-        let req = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {good}\r\nOrigin: http://evil.example\r\nReferer: http://evil.example/\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let req = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {good}\r\nReferer: https://github.com/cjpais/Handy\r\nContent-Length: {}\r\n\r\n{body}", body.len());
         assert_eq!(raw(&g, req.as_bytes()).0, 200, "{good}");
         let seen = rx
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
             .to_ascii_lowercase();
         assert!(seen.contains(&format!("host: {up}\r\n")), "{seen}");
-        assert!(
-            !seen.contains("origin:") && !seen.contains("referer:"),
-            "{seen}"
-        );
+        assert!(!seen.contains("referer:"), "{seen}");
     }
+}
+
+#[test]
+fn a_request_from_a_web_page_is_refused() {
+    let (tx, rx) = mpsc::channel::<String>();
+    let tx = std::sync::Mutex::new(tx);
+    let up = fake(move |s, req| {
+        let _ = tx.lock().unwrap().send(req);
+        json_reply(s, "200 OK", &completion("add a Taskhive for this", "stop"));
+    });
+    let g = guard(&up, |_| {});
+    let send = |method: &str, path: &str, header: &str, body: &str| {
+        let req = format!("{method} {path} HTTP/1.1\r\nHost: {g}\r\n{header}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        raw(&g, req.as_bytes()).0
+    };
+    for header in [
+        "Origin: https://page.example",
+        "origin: null",
+        "Origin: http://localhost:3000",
+        "Sec-Fetch-Site: cross-site",
+        "sec-fetch-site: same-site",
+    ] {
+        let chat = send("POST", "/v1/chat/completions", header, &chat_body());
+        assert_eq!(chat, 403, "{header}");
+        assert_eq!(send("GET", "/v1/models", header, ""), 403, "{header}");
+    }
+    assert!(
+        rx.try_recv().is_err(),
+        "a refused request must not reach the upstream"
+    );
+    // An address typed in the browser, and a client that is not a browser.
+    assert_eq!(send("GET", "/v1/models", "Sec-Fetch-Site: none", ""), 200);
+    assert_eq!(chat(&g).0, 200);
 }
 
 // G6: log rotation
@@ -474,4 +530,52 @@ fn the_log_rotates_at_one_mib_and_keeps_one_old_file() {
     assert_eq!(std::fs::read(&old).unwrap()[0], b'y');
     assert!(!d.join("requests.log.2").exists());
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn the_log_has_no_control_characters_of_a_request() {
+    let d = temp_dir("log-control");
+    let log = d.join("requests.log");
+    let l = log.clone();
+    let g = guard(&closed_port(), move |c| c.log = Some(l));
+    let path = "/\u{1b}]0;title\u{7}\u{9b}2J";
+    assert_eq!(raw(&g, &request("GET", path, &g, "")).0, 404);
+    let path = "/v1/models?\u{1b}[31m";
+    assert_eq!(raw(&g, &request("GET", path, &g, "")).0, 502);
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(text.lines().count(), 2, "{text:?}");
+    assert!(
+        !text.contains(|c: char| c.is_control() && c != '\t' && c != '\n'),
+        "{text:?}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_burst_of_whole_requests_keeps_the_limit_of_eight() {
+    let (tx, rx) = mpsc::channel::<()>();
+    let tx = std::sync::Mutex::new(tx);
+    let up = fake(move |_s, _req| {
+        let _ = tx.lock().unwrap().send(());
+        std::thread::sleep(Duration::from_secs(10));
+    });
+    let g = guard(&up, |_| {});
+    let body = r#"{"stream":true,"messages":[{"role":"user","content":"x"}]}"#;
+    let req = request("POST", "/v1/chat/completions", &g, body);
+    let open: Vec<TcpStream> = (0..60)
+        .map(|_| {
+            let mut s = TcpStream::connect(&g).unwrap();
+            let _ = s.write_all(&req);
+            s
+        })
+        .collect();
+    let mut in_work = 0;
+    while rx.recv_timeout(Duration::from_secs(1)).is_ok() {
+        in_work += 1;
+    }
+    assert!(
+        (1..=8).contains(&in_work),
+        "{in_work} requests were in work at a time"
+    );
+    drop(open);
 }

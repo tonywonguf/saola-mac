@@ -16,7 +16,8 @@ import sys
 
 PROMPT_ID = "s1_mini_cleanup"
 PROMPT = "[Styling: semi-formal] [Structure: prose] [Context: general]\n${output}"
-GUARD_URL = "http://localhost:11436/v1"
+# The address, not "localhost": that name also means ::1, where handy-guard does not listen.
+GUARD_URL = "http://127.0.0.1:11436/v1"
 
 
 def apply(s):
