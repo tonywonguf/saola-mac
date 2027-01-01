@@ -505,3 +505,22 @@ fn the_log_rotates_at_one_mib_and_keeps_one_old_file() {
     assert!(!d.join("requests.log.2").exists());
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn the_log_has_no_control_characters_of_a_request() {
+    let d = temp_dir("log-control");
+    let log = d.join("requests.log");
+    let l = log.clone();
+    let g = guard(&closed_port(), move |c| c.log = Some(l));
+    let path = "/\u{1b}]0;title\u{7}\u{9b}2J";
+    assert_eq!(raw(&g, &request("GET", path, &g, "")).0, 404);
+    let path = "/v1/models?\u{1b}[31m";
+    assert_eq!(raw(&g, &request("GET", path, &g, "")).0, 502);
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(text.lines().count(), 2, "{text:?}");
+    assert!(
+        !text.contains(|c: char| c.is_control() && c != '\t' && c != '\n'),
+        "{text:?}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}

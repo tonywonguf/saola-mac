@@ -387,9 +387,10 @@ fn decode_chunked(mut b: &[u8]) -> Vec<u8> {
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 
 /// Append one line to the request log. At 1 MiB the log moves to `requests.log.1` (one old
-/// file is kept) and a new log starts.
+/// file is kept) and a new log starts. Control characters of the request become `?`.
 fn log_line(cfg: &Config, line: &str) {
     let Some(log) = &cfg.log else { return };
+    let line = line.replace(|c: char| c.is_control() && c != '\t', "?");
     let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if std::fs::metadata(log)
         .map(|m| m.len() >= LOG_MAX)
