@@ -43,10 +43,18 @@ class SaolaTest(unittest.TestCase):
     def test_test_command_does_not_import_from_the_current_folder(self):
         answer = json.dumps({"choices": [{"message": {"content": " Clean text. "}}]})
         self.stub("curl", f"echo '{answer}'")
+        self.stub("lsof", "echo 123")
         (self.work / "json.py").write_text("raise SystemExit('wrong json module')\n")
         r = self.saola("test")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("out: Clean text.", r.stdout)
+
+    def test_no_request_to_this_mac_goes_to_a_proxy(self):
+        answer = json.dumps({"choices": [{"message": {"content": "Clean text."}}]})
+        self.stub("curl", f"""case " $* " in *" --noproxy "*) echo '{answer}' ;; *) exit 22 ;; esac""")
+        self.stub("lsof", "echo 123")
+        r = self.saola("test")
+        self.assertIn("out: Clean text.", r.stdout, r.stderr)
 
     def test_settings_helper_does_not_import_from_the_current_folder(self):
         for name in ("brew", "ollama"):
@@ -58,6 +66,48 @@ class SaolaTest(unittest.TestCase):
         (self.work / "json.py").write_text("raise SystemExit('wrong json module')\n")
         r = self.saola("setup", "--dry-run", PYTHONPATH=":/usr/lib/none")
         self.assertIn("would change the Handy cleanup settings", r.stdout, r.stderr)
+
+    def test_status_says_when_another_account_has_the_port(self):
+        self.stub("curl", "exit 0")
+        self.stub("ollama", "echo s1-mini:latest")
+        # Without -a, lsof also lists the files of this account that have no port.
+        self.stub("lsof", 'case " $* " in *" -a -u $(id -u) -iTCP:114"*) echo 123 ;; *) exit 1 ;; esac')
+        out = self.saola("status").stdout
+        self.assertIn("handy-guard running on 127.0.0.1:11436\n", out)
+        self.assertIn("ollama      running on 127.0.0.1:11434\n", out)
+        self.stub("lsof", "exit 1")
+        out = self.saola("status").stdout
+        self.assertIn("handy-guard NOT yours", out)
+        self.assertIn("another account runs it", out)
+        self.assertEqual(self.saola("test").returncode, 1)
+
+    def test_status_names_another_account_that_hides(self):
+        self.stub("ollama", 'echo "$*" >>"$HOME/ollama.log"')
+        self.stub("brew", "exit 1")
+        self.stub("curl", "exit 22")
+        self.stub("lsof", "exit 1")
+        out = self.saola("status").stdout
+        self.assertIn("handy-guard NOT yours", out)
+        self.assertIn("another account runs it", out)
+        self.assertIn("another account", self.saola("test").stderr)
+        self.saola("uninstall")
+        self.assertNotIn("rm s1-mini", (self.dir / "home/ollama.log").read_text())
+        self.stub("curl", "exit 7")
+        out = self.saola("status").stdout
+        self.assertIn("handy-guard NOT running", out)
+        self.assertIn("ollama      NOT running", out)
+
+    def test_setup_stops_when_another_account_has_the_port(self):
+        self.stub("curl", "exit 0")
+        self.stub("ollama", "echo s1-mini:latest")
+        self.stub("brew", "exit 0")
+        self.stub("lsof", "exit 1")
+        (self.dir / "home/Applications/Handy.app").mkdir(parents=True)
+        r = self.saola("setup")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("another account on this Mac uses 127.0.0.1:11436", r.stderr)
+        self.assertIn("saola uninstall", r.stderr)
+        self.assertNotIn("9. Handy cleanup settings", r.stdout)
 
     def test_uninstall_ignores_the_handy_of_another_account(self):
         for name in ("brew", "ollama", "osascript", "sleep"):

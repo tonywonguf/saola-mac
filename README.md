@@ -68,6 +68,8 @@ handy-guard reads your rules from `~/.config/handy-guard/rules`. Write one rule 
 
 handy-guard and Ollama listen only on 127.0.0.1. handy-guard refuses a request whose Host header is not `localhost` or `127.0.0.1`, so a web page cannot use it. The handy-guard log has counts and times, not your text. `saola setup` makes sure that the SHA-256 value of the S1-mini download is correct before it uses the file.
 
+An account that takes the port of handy-guard first gets your text. If your Mac has more than one account, run `saola status` after you log in. Do not dictate when it says `NOT yours`. If it says that another account runs Ollama, quit Ollama in that account and run `saola setup` again.
+
 ## Install without Homebrew
 
 1. Install Rust, Ollama and Handy.
