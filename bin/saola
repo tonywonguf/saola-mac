@@ -211,8 +211,10 @@ cmd_status() {
   if up "$OLLAMA" api/version; then echo "ollama      running on $OLLAMA"; else echo "ollama      NOT running (brew services start ollama)"; fi
   if have ollama && ollama list 2>/dev/null | grep -q '^s1-mini'; then echo "s1-mini     in Ollama"; else echo "s1-mini     missing (saola setup)"; fi
   if up "$GUARD" v1/models; then echo "handy-guard running on $GUARD"; else echo "handy-guard NOT running (saola setup)"; fi
-  if [ -f "$HANDY_SETTINGS" ] && grep -q 'localhost:11436' "$HANDY_SETTINGS"; then
+  if [ -f "$HANDY_SETTINGS" ] && grep -qF "http://$GUARD/" "$HANDY_SETTINGS"; then
     echo "handy       cleanup goes to handy-guard"
+  elif [ -f "$HANDY_SETTINGS" ] && grep -qF "http://localhost:${GUARD##*:}/" "$HANDY_SETTINGS"; then
+    echo "handy       cleanup uses the old address localhost (run saola setup)"
   else
     echo "handy       cleanup not set (open Handy one time, quit it, then saola setup)"
   fi

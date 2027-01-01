@@ -59,7 +59,7 @@ class ConfigureTest(unittest.TestCase):
         self.assertTrue(s["post_process_enabled"])
         self.assertEqual(s["post_process_provider_id"], "custom")
         custom = next(p for p in s["post_process_providers"] if p["id"] == "custom")
-        self.assertEqual(custom["base_url"], "http://localhost:11436/v1")
+        self.assertEqual(custom["base_url"], "http://127.0.0.1:11436/v1")
         self.assertEqual(s["post_process_models"]["custom"], "s1-mini")
         self.assertEqual(s["post_process_selected_prompt_id"], "s1_mini_cleanup")
         self.assertEqual(len(s["post_process_prompts"]), 2)
@@ -75,6 +75,18 @@ class ConfigureTest(unittest.TestCase):
         _, twice = self.run_on(once)
         self.assertEqual(once, twice)
         self.assertEqual(len(twice["settings"]["post_process_prompts"]), 2)
+
+    def test_moves_the_address_of_an_older_version(self):
+        _, data = self.run_on(FRESH)
+        custom = next(
+            p for p in data["settings"]["post_process_providers"] if p["id"] == "custom"
+        )
+        custom["base_url"] = "http://localhost:11436/v1"
+        _, out = self.run_on(data)
+        custom = next(
+            p for p in out["settings"]["post_process_providers"] if p["id"] == "custom"
+        )
+        self.assertEqual(custom["base_url"], "http://127.0.0.1:11436/v1")
 
     def test_adds_custom_provider_when_missing(self):
         data = {"settings": {"post_process_providers": []}}
