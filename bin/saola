@@ -90,7 +90,8 @@ EOF
   launchctl bootstrap "gui/$(id -u)" "$AGENT_PLIST"
 }
 
-handy_running() { pgrep -x Handy >/dev/null 2>&1 || pgrep -x handy >/dev/null 2>&1; }
+# Only the Handy of this account counts. Another account on the Mac can run its own.
+handy_running() { pgrep -u "$(id -u)" -x Handy >/dev/null 2>&1 || pgrep -u "$(id -u)" -x handy >/dev/null 2>&1; }
 
 quit_handy() {
   handy_running || return 0

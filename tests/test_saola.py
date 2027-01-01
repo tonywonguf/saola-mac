@@ -59,6 +59,19 @@ class SaolaTest(unittest.TestCase):
         r = self.saola("setup", "--dry-run", PYTHONPATH=":/usr/lib/none")
         self.assertIn("would change the Handy cleanup settings", r.stdout, r.stderr)
 
+    def test_uninstall_ignores_the_handy_of_another_account(self):
+        for name in ("brew", "ollama", "osascript", "sleep"):
+            self.stub(name, "exit 0")
+        # Without -u, pgrep also finds the processes of other accounts.
+        self.stub("pgrep", 'case " $* " in *" -u "*) exit 1 ;; *) exit 0 ;; esac')
+        d = self.dir / "home/Library/Application Support/com.pais.handy"
+        d.mkdir(parents=True)
+        (d / "settings_store.json").write_text("new")
+        (d / "settings_store.json.bak-saola").write_text("old")
+        r = self.saola("uninstall")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((d / "settings_store.json").read_text(), "old")
+
 
 if __name__ == "__main__":
     unittest.main()
