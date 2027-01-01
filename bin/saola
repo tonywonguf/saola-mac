@@ -136,7 +136,7 @@ cmd_setup() {
   fi
 
   step "5. S1-mini, the cleanup model ($((MODEL_BYTES / 1000000)) MB)"
-  if [ "$DRY" = 0 ] && ollama list 2>/dev/null | grep -q '^s1-mini'; then
+  if [ "$DRY" = 0 ] && ollama list 2>/dev/null | grep '^s1-mini' >/dev/null; then
     say "already in Ollama"
   else
     local f="$DATA/models/$MODEL_FILE"
@@ -222,7 +222,7 @@ cmd_status() {
   if taken "$OLLAMA" api/version; then echo "ollama      running on $OLLAMA (another account runs it and can read your text)"
   elif up "$OLLAMA" api/version; then echo "ollama      running on $OLLAMA"
   else echo "ollama      NOT running (brew services start ollama)"; fi
-  if have ollama && ollama list 2>/dev/null | grep -q '^s1-mini'; then echo "s1-mini     in Ollama"; else echo "s1-mini     missing (saola setup)"; fi
+  if have ollama && ollama list 2>/dev/null | grep '^s1-mini' >/dev/null; then echo "s1-mini     in Ollama"; else echo "s1-mini     missing (saola setup)"; fi
   if taken "$GUARD" v1/models; then echo "handy-guard NOT yours: another account on this Mac uses $GUARD"
   elif up "$GUARD" v1/models; then echo "handy-guard running on $GUARD"
   else echo "handy-guard NOT running (saola setup)"; fi
