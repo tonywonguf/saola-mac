@@ -2,7 +2,7 @@
 //! truncated answers and log rotation. A fake upstream is a std TcpListener thread.
 
 use handy_guard::rules::{parse_rules, DEFAULT_RULES};
-use handy_guard::serve::{serve_on, Config};
+use handy_guard::serve::{serve_on, Config, MAX_BODY};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
@@ -277,7 +277,8 @@ fn a_huge_content_length_is_refused_without_reading_it() {
     );
     assert_eq!(raw(&g, req.as_bytes()).0, 413);
     let req = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: {g}\r\nContent-Length: 1048577\r\n\r\n"
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {g}\r\nContent-Length: {}\r\n\r\n",
+        MAX_BODY + 1
     );
     assert_eq!(raw(&g, req.as_bytes()).0, 413);
     // The proxy still works.
@@ -285,12 +286,12 @@ fn a_huge_content_length_is_refused_without_reading_it() {
 }
 
 #[test]
-fn a_body_of_exactly_one_mib_is_accepted() {
+fn a_body_of_the_largest_size_is_accepted() {
     let up = fake(|s, _| json_reply(s, "200 OK", &completion("ok", "stop")));
     let g = guard(&up, |_| {});
-    let pad = "a".repeat(1024 * 1024 - 100);
+    let pad = "a".repeat(MAX_BODY - 10);
     let body = format!("{{\"pad\":\"{pad}\"}}");
-    assert!(body.len() <= 1024 * 1024);
+    assert_eq!(body.len(), 64 * 1024);
     let (status, _) = raw(&g, &request("POST", "/v1/chat/completions", &g, &body));
     assert_eq!(status, 200); // not refused for size (413); relayed to the fake upstream
 }

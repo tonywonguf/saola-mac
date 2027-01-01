@@ -13,7 +13,7 @@
 //!
 //! Only plain HTTP/1.1 with Content-Length is handled, which is what Handy and Ollama use on
 //! localhost. Each connection is one request (Connection: close). Request limits: 16 KiB of
-//! request line and headers, 1 MiB of body, a total read deadline, 8 concurrent requests, and
+//! request line and headers, 64 KiB of body, a total read deadline, 8 concurrent requests, and
 //! no chunked request bodies (answer 411).
 
 use crate::rules::{apply, Rule};
@@ -24,7 +24,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const MAX_HEAD: usize = 16 * 1024;
-pub const MAX_BODY: usize = 1024 * 1024;
+/// About 11,000 words. The JSON tree of a body can need about 130 times its size: 8 MiB for one
+/// request, 64 MiB for 8.
+pub const MAX_BODY: usize = 64 * 1024;
 pub const MAX_CONCURRENT: usize = 8;
 pub const MAX_UPSTREAM_BODY: usize = 8 * 1024 * 1024;
 pub const LOG_MAX: u64 = 1024 * 1024;
