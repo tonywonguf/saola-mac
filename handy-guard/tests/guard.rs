@@ -348,12 +348,37 @@ fn a_slow_client_gets_a_timeout() {
 }
 
 #[test]
-fn too_many_open_connections_get_a_503() {
-    let g = guard(&closed_port(), |c| c.read_timeout = Duration::from_secs(3));
-    let idle: Vec<TcpStream> = (0..8).map(|_| TcpStream::connect(&g).unwrap()).collect();
+fn too_many_requests_at_a_time_get_a_503() {
+    let (tx, rx) = mpsc::channel::<()>();
+    let tx = std::sync::Mutex::new(tx);
+    let up = fake(move |_s, _req| {
+        let _ = tx.lock().unwrap().send(());
+        std::thread::sleep(Duration::from_secs(3));
+    });
+    let g = guard(&up, |c| c.deadline = Duration::from_secs(5));
+    let busy: Vec<_> = (0..8)
+        .map(|_| {
+            let g = g.clone();
+            std::thread::spawn(move || chat(&g).0)
+        })
+        .collect();
+    for _ in 0..8 {
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
+    assert_eq!(raw(&g, &request("GET", "/v1/models", &g, "")).0, 503);
+    for b in busy {
+        assert_eq!(b.join().unwrap(), 200);
+    }
+}
+
+#[test]
+fn silent_connections_make_room_for_a_request() {
+    let g = guard(&closed_port(), |c| c.read_timeout = Duration::from_secs(5));
+    let idle: Vec<TcpStream> = (0..40).map(|_| TcpStream::connect(&g).unwrap()).collect();
     std::thread::sleep(Duration::from_millis(200));
-    let (status, _) = raw(&g, b"GET /v1/models HTTP/1.1\r\n\r\n");
-    assert_eq!(status, 503);
+    let t = Instant::now();
+    assert_eq!(content_of(&chat(&g).1), TRANSCRIPT);
+    assert!(t.elapsed() < Duration::from_secs(2));
     drop(idle);
 }
 
@@ -524,4 +549,33 @@ fn the_log_has_no_control_characters_of_a_request() {
         "{text:?}"
     );
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_burst_of_whole_requests_keeps_the_limit_of_eight() {
+    let (tx, rx) = mpsc::channel::<()>();
+    let tx = std::sync::Mutex::new(tx);
+    let up = fake(move |_s, _req| {
+        let _ = tx.lock().unwrap().send(());
+        std::thread::sleep(Duration::from_secs(10));
+    });
+    let g = guard(&up, |_| {});
+    let body = r#"{"stream":true,"messages":[{"role":"user","content":"x"}]}"#;
+    let req = request("POST", "/v1/chat/completions", &g, body);
+    let open: Vec<TcpStream> = (0..60)
+        .map(|_| {
+            let mut s = TcpStream::connect(&g).unwrap();
+            let _ = s.write_all(&req);
+            s
+        })
+        .collect();
+    let mut in_work = 0;
+    while rx.recv_timeout(Duration::from_secs(1)).is_ok() {
+        in_work += 1;
+    }
+    assert!(
+        (1..=8).contains(&in_work),
+        "{in_work} requests were in work at a time"
+    );
+    drop(open);
 }

@@ -14,11 +14,12 @@
 //! Only plain HTTP/1.1 with Content-Length is handled, which is what Handy and Ollama use on
 //! localhost. Each connection is one request (Connection: close). Request limits: 16 KiB of
 //! request line and headers, 64 KiB of body, a total read deadline, 8 concurrent requests, and
-//! no chunked request bodies (answer 411).
+//! no chunked request bodies (answer 411). When all 8 places are in use, a new connection takes
+//! the place of the oldest one that has not sent its whole request yet.
 
 use crate::rules::{apply, Rule};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -555,9 +556,41 @@ fn short_err(e: &std::io::Error) -> String {
     }
 }
 
-fn handle(mut client: TcpStream, cfg: &Config) -> std::io::Result<()> {
+/// Connections that have not sent their whole request yet, oldest first.
+#[derive(Clone, Default)]
+struct Waiting(Arc<Mutex<Vec<(u64, TcpStream)>>>);
+
+impl Waiting {
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<(u64, TcpStream)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// False when the connection was closed to make room.
+    fn remove(&self, id: u64) -> bool {
+        let mut list = self.list();
+        let before = list.len();
+        list.retain(|(i, _)| *i != id);
+        list.len() != before
+    }
+
+    /// Close the oldest connection. False when no connection waits.
+    fn close_oldest(&self) -> bool {
+        let mut list = self.list();
+        if list.is_empty() {
+            return false;
+        }
+        let _ = list.remove(0).1.shutdown(Shutdown::Both);
+        true
+    }
+}
+
+fn handle(mut client: TcpStream, cfg: &Config, waiting: &Waiting, id: u64) -> std::io::Result<()> {
+    let req = read_request(&client, cfg.read_timeout);
+    if !waiting.remove(id) {
+        return Ok(());
+    }
     client.set_write_timeout(Some(Duration::from_secs(10)))?;
-    let req = match read_request(&client, cfg.read_timeout) {
+    let req = match req {
         Ok(r) => r,
         Err(Refusal(code, msg)) => {
             log_line(cfg, &format!("refused\t{code}\t{msg}"));
@@ -700,18 +733,24 @@ impl Drop for Slot {
 pub fn serve_on(listener: TcpListener, cfg: Config) -> std::io::Result<()> {
     let cfg = Arc::new(cfg);
     let active = Arc::new(AtomicUsize::new(0));
-    for conn in listener.incoming() {
+    let waiting = Waiting::default();
+    for (id, conn) in (0u64..).zip(listener.incoming()) {
         let Ok(mut conn) = conn else { continue };
-        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONCURRENT {
+        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONCURRENT && !waiting.close_oldest() {
             active.fetch_sub(1, Ordering::SeqCst);
             let _ = conn.set_write_timeout(Some(Duration::from_secs(1)));
             let _ = respond_error(&mut conn, 503, "too many requests");
             continue;
         }
-        let (cfg, slot) = (cfg.clone(), Slot(active.clone()));
+        let Ok(c) = conn.try_clone() else {
+            active.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        };
+        waiting.list().push((id, c));
+        let (cfg, slot, waiting) = (cfg.clone(), Slot(active.clone()), waiting.clone());
         std::thread::spawn(move || {
             let _slot = slot;
-            if let Err(e) = handle(conn, &cfg) {
+            if let Err(e) = handle(conn, &cfg, &waiting, id) {
                 eprintln!("handy-guard: request failed: {e}");
             }
         });
