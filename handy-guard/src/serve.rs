@@ -4,7 +4,8 @@
 //! rules to the user message, sends the request on to the upstream server, and returns the
 //! answer to Handy. Only `GET /v1/models` and `POST /v1/chat/completions` are forwarded; any
 //! other path gets 404, and a request whose Host header is not localhost or 127.0.0.1 gets 403
-//! (so a DNS-rebinding page cannot use the proxy to get around Ollama's own Host check).
+//! (so a DNS-rebinding page cannot use the proxy to get around Ollama's own Host check). A
+//! request with the headers that a browser adds for a web page (Origin, Sec-Fetch-Site) gets 403.
 //!
 //! The proxy fails open: when the upstream is down, errors, or does not answer within the
 //! total deadline, a chat request gets a valid chat completion whose content is the transcript
@@ -178,6 +179,16 @@ pub fn host_allowed(host: &str) -> bool {
         None => host,
     };
     name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1"
+}
+
+/// True when a browser sent the request for a web page. A browser adds Origin to each POST of a
+/// page and Sec-Fetch-Site to each request ("none" is an address that the user typed). Handy
+/// and curl send neither.
+fn from_web_page(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("origin")
+            || (k.eq_ignore_ascii_case("sec-fetch-site") && !v.eq_ignore_ascii_case("none"))
+    })
 }
 
 /// True for the two requests that are forwarded.
@@ -481,12 +492,11 @@ fn send(
     ))?;
     let mut head = format!("{} {} HTTP/1.1\r\n", req.method, req.path);
     for (k, v) in &req.headers {
-        // Host is set to the upstream address. Origin and Referer are not passed on.
+        // Host is set to the upstream address. Referer is not passed on.
         let skip = [
             "content-length",
             "connection",
             "host",
-            "origin",
             "referer",
             "transfer-encoding",
         ];
@@ -558,6 +568,10 @@ fn handle(mut client: TcpStream, cfg: &Config) -> std::io::Result<()> {
     if !host_ok {
         log_line(cfg, "refused\t403\thost");
         return respond_error(&mut client, 403, "Host must be localhost or 127.0.0.1");
+    }
+    if from_web_page(&req.headers) {
+        log_line(cfg, "refused\t403\torigin");
+        return respond_error(&mut client, 403, "requests from web pages are refused");
     }
     if !route_allowed(&req.method, &req.path) {
         log_line(

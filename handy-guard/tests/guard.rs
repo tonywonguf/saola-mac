@@ -438,18 +438,48 @@ fn the_host_header_must_be_local_and_is_sent_on_as_the_upstream_address() {
         format!("127.0.0.1:{port}"),
         "LOCALHOST".to_string(),
     ] {
-        let req = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {good}\r\nOrigin: http://evil.example\r\nReferer: http://evil.example/\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let req = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {good}\r\nReferer: https://github.com/cjpais/Handy\r\nContent-Length: {}\r\n\r\n{body}", body.len());
         assert_eq!(raw(&g, req.as_bytes()).0, 200, "{good}");
         let seen = rx
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
             .to_ascii_lowercase();
         assert!(seen.contains(&format!("host: {up}\r\n")), "{seen}");
-        assert!(
-            !seen.contains("origin:") && !seen.contains("referer:"),
-            "{seen}"
-        );
+        assert!(!seen.contains("referer:"), "{seen}");
     }
+}
+
+#[test]
+fn a_request_from_a_web_page_is_refused() {
+    let (tx, rx) = mpsc::channel::<String>();
+    let tx = std::sync::Mutex::new(tx);
+    let up = fake(move |s, req| {
+        let _ = tx.lock().unwrap().send(req);
+        json_reply(s, "200 OK", &completion("add a Taskhive for this", "stop"));
+    });
+    let g = guard(&up, |_| {});
+    let send = |method: &str, path: &str, header: &str, body: &str| {
+        let req = format!("{method} {path} HTTP/1.1\r\nHost: {g}\r\n{header}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        raw(&g, req.as_bytes()).0
+    };
+    for header in [
+        "Origin: https://page.example",
+        "origin: null",
+        "Origin: http://localhost:3000",
+        "Sec-Fetch-Site: cross-site",
+        "sec-fetch-site: same-site",
+    ] {
+        let chat = send("POST", "/v1/chat/completions", header, &chat_body());
+        assert_eq!(chat, 403, "{header}");
+        assert_eq!(send("GET", "/v1/models", header, ""), 403, "{header}");
+    }
+    assert!(
+        rx.try_recv().is_err(),
+        "a refused request must not reach the upstream"
+    );
+    // An address typed in the browser, and a client that is not a browser.
+    assert_eq!(send("GET", "/v1/models", "Sec-Fetch-Site: none", ""), 200);
+    assert_eq!(chat(&g).0, 200);
 }
 
 // G6: log rotation
